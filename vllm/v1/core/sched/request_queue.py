@@ -4,7 +4,7 @@
 import heapq
 from abc import ABC, abstractmethod
 from collections import deque
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from enum import Enum
 
 from vllm.v1.request import Request
@@ -199,11 +199,50 @@ class PriorityRequestQueue(RequestQueue):
             yield heapq.heappop(heap_copy)
 
 
+ContinuumRanker = Callable[[Request], tuple[int, float, float, str]]
+
+
+class ContinuumRequestQueue(FCFSRequestQueue):
+    """FCFS storage with a scheduler-provided Continuum ranking function."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._ranker: ContinuumRanker | None = None
+
+    def set_ranker(self, ranker: ContinuumRanker) -> None:
+        self._ranker = ranker
+
+    def rank(self, request: Request) -> tuple[int, float, float, str]:
+        if self._ranker is None:
+            return (1, request.arrival_time, request.arrival_time, request.request_id)
+        return self._ranker(request)
+
+    def peek_request(self) -> Request:
+        if not self:
+            raise IndexError("peek from an empty queue")
+        if self._ranker is None:
+            return self[0]
+        return min(deque.__iter__(self), key=self._ranker)
+
+    def pop_request(self) -> Request:
+        request = self.peek_request()
+        self.remove(request)
+        return request
+
+    def __iter__(self) -> Iterator[Request]:
+        if self._ranker is None:
+            return deque.__iter__(self)
+        requests = sorted(deque.__iter__(self), key=self._ranker)
+        return iter(requests)
+
+
 def create_request_queue(policy: SchedulingPolicy) -> RequestQueue:
     """Create request queue based on scheduling policy."""
     if policy == SchedulingPolicy.PRIORITY:
         return PriorityRequestQueue()
-    elif policy in (SchedulingPolicy.FCFS, SchedulingPolicy.CONTINUUM):
+    elif policy == SchedulingPolicy.CONTINUUM:
+        return ContinuumRequestQueue()
+    elif policy == SchedulingPolicy.FCFS:
         return FCFSRequestQueue()
     else:
         raise ValueError(f"Unknown scheduling policy: {policy}")

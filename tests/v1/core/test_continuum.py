@@ -12,6 +12,11 @@ from vllm.v1.core.sched.continuum import (
     PinManager,
 )
 from vllm.v1.core.sched.continuum_scheduler import ContinuumSchedulerMixin
+from vllm.v1.core.sched.request_queue import (
+    ContinuumRequestQueue,
+    SchedulingPolicy,
+    create_request_queue,
+)
 
 
 @dataclass
@@ -41,14 +46,19 @@ class _SchedulerBase:
         self.vllm_config = SimpleNamespace(model_config=model_config)
         self.kv_cache_manager = _KVCacheManager()
         self.requests: dict[str, Any] = {}
+        self.waiting = create_request_queue(SchedulingPolicy.CONTINUUM)
+        self.skipped_waiting = create_request_queue(SchedulingPolicy.CONTINUUM)
 
     def add_request(self, request: Any) -> None:
         self.requests[request.request_id] = request
+        self.waiting.add_request(request)
 
     def schedule(self) -> str:
         return "scheduled"
 
     def _free_request(self, request: Any, delay_free_blocks: bool = False) -> None:
+        if request in self.waiting:
+            self.waiting.remove_request(request)
         if not delay_free_blocks:
             self._free_blocks(request)
 
@@ -75,6 +85,7 @@ def _continuum_request(
     job_id: str = "job",
     is_last_step: bool = False,
     this_func_call: str = "pytest",
+    arrival_time: float = 0.0,
 ) -> Any:
     extra_args = {
         "job_id": job_id,
@@ -85,6 +96,7 @@ def _continuum_request(
         request_id=request_id,
         sampling_params=SimpleNamespace(extra_args=extra_args),
         output_token_ids=[],
+        arrival_time=arrival_time,
     )
 
 
@@ -166,3 +178,25 @@ def test_scheduler_releases_last_step_immediately() -> None:
 
     assert scheduler.kv_cache_manager.freed == [request]
     assert len(scheduler._continuum_pins) == 0
+
+
+def test_continuum_queue_prioritizes_pinned_job_then_job_fcfs() -> None:
+    scheduler = _Scheduler(continuum_clock=_Clock(10.0))
+    older_job_later_request = _continuum_request(
+        "old-second", job_id="old", arrival_time=4.0
+    )
+    older_job_first_request = _continuum_request(
+        "old-first", job_id="old", arrival_time=1.0
+    )
+    pinned_job_request = _continuum_request("pinned", job_id="pinned", arrival_time=3.0)
+
+    scheduler.add_request(older_job_first_request)
+    scheduler.add_request(older_job_later_request)
+    scheduler.add_request(pinned_job_request)
+    assert isinstance(scheduler.waiting, ContinuumRequestQueue)
+    assert scheduler.waiting.peek_request() is older_job_first_request
+
+    scheduler._continuum_pins.pin("pinned", _Request("finished"), expires_at=12.0)
+    assert scheduler.waiting.pop_request() is pinned_job_request
+    assert scheduler.waiting.pop_request() is older_job_first_request
+    assert scheduler.waiting.pop_request() is older_job_later_request

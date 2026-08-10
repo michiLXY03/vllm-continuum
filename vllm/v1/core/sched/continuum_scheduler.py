@@ -16,6 +16,10 @@ from vllm.v1.core.sched.continuum import (
     TTLDecision,
     TTLPolicy,
 )
+from vllm.v1.core.sched.request_queue import (
+    ContinuumRequestQueue,
+    RequestQueue,
+)
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import Request
 
@@ -39,7 +43,17 @@ class ContinuumSchedulerMixin:
 
         self._continuum_pins = PinManager()
         self._continuum_finish_decisions: dict[str, TTLDecision | None] = {}
+        self._continuum_job_arrival: dict[str, float] = {}
         self._continuum_output_decoder = output_decoder or self._make_output_decoder()
+        self._bind_continuum_queues()
+
+    def _bind_continuum_queues(self) -> None:
+        for queue in (self.waiting, self.skipped_waiting):
+            if not isinstance(queue, ContinuumRequestQueue):
+                raise TypeError(
+                    "Continuum scheduler requires ContinuumRequestQueue instances."
+                )
+            queue.set_ranker(self._continuum_rank)
 
     def _make_output_decoder(self) -> OutputDecoder | None:
         try:
@@ -58,10 +72,41 @@ class ContinuumSchedulerMixin:
     def add_request(self, request: Request) -> None:
         metadata = ContinuumRequestMetadata.from_request(request)
         if metadata.enabled:
+            assert metadata.job_id is not None
+            self._continuum_job_arrival.setdefault(
+                metadata.job_id, request.arrival_time
+            )
             self._continuum_ttl_policy.on_request_arrival(
                 metadata, self._continuum_clock()
             )
         super().add_request(request)
+
+    def _continuum_rank(self, request: Request) -> tuple[int, float, float, str]:
+        metadata = ContinuumRequestMetadata.from_request(request)
+        job_id = metadata.job_id
+        is_pinned = job_id is not None and job_id in self._continuum_pins
+        job_arrival = (
+            self._continuum_job_arrival.get(job_id, request.arrival_time)
+            if job_id is not None
+            else request.arrival_time
+        )
+        return (
+            0 if is_pinned else 1,
+            job_arrival,
+            request.arrival_time,
+            request.request_id,
+        )
+
+    def _select_waiting_queue_for_scheduling(self) -> RequestQueue | None:
+        if self.waiting and self.skipped_waiting:
+            waiting_request = self.waiting.peek_request()
+            skipped_request = self.skipped_waiting.peek_request()
+            if self._continuum_rank(waiting_request) <= self._continuum_rank(
+                skipped_request
+            ):
+                return self.waiting
+            return self.skipped_waiting
+        return self.waiting or self.skipped_waiting or None
 
     def schedule(self):
         self._expire_continuum_pins()
