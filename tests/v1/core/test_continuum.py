@@ -58,6 +58,16 @@ class _RecordingReconstructionCost:
         return self.seconds
 
 
+class _FixedMemoryfulness(MemoryfulnessEstimator):
+    def __init__(self, value: float) -> None:
+        super().__init__()
+        self._value = value
+
+    @property
+    def value(self) -> float:
+        return self._value
+
+
 class _SchedulerBase:
     def __init__(self) -> None:
         model_config = SimpleNamespace(skip_tokenizer_init=True)
@@ -269,6 +279,43 @@ def test_paper_ttl_returns_zero_decision_when_pinning_has_no_utility() -> None:
     assert decision is not None
     assert decision.ttl_seconds == 0.0
     assert decision.expected_utility == 0.0
+
+
+def test_paper_ttl_uses_queue_delay_and_memoryfulness_in_utility() -> None:
+    config = PaperTTLConfig(history_threshold=0, max_history_samples=10)
+    policy = PaperTTLPolicy(
+        config=config,
+        reconstruction_cost=ConstantReconstructionCostEstimator(0.0),
+    )
+    policy.tool_history.observe("pytest", 5.0)
+    metadata = ContinuumRequestMetadata(job_id="job", this_func_call="pytest")
+
+    without_queue_delay = policy.on_request_finished(
+        metadata, output_text=None, now=10.0
+    )
+    assert without_queue_delay is not None
+    assert without_queue_delay.ttl_seconds == 0.0
+
+    policy.observe_queue_delay(10.0)
+    with_memoryfulness = policy.on_request_finished(
+        metadata, output_text=None, now=20.0
+    )
+    assert with_memoryfulness is not None
+    assert with_memoryfulness.ttl_seconds == 5.0
+    assert with_memoryfulness.expected_utility == 5.0
+
+    policy.memoryfulness = _FixedMemoryfulness(0.0)
+    memoryless = policy.on_request_finished(metadata, output_text=None, now=30.0)
+    assert memoryless is not None
+    assert memoryless.ttl_seconds == 0.0
+
+
+def test_paper_ttl_public_defaults_match_paper_and_open_example() -> None:
+    config = PaperTTLConfig()
+
+    assert config.history_threshold == 100
+    assert config.cold_start_ttl_seconds == 2.0
+    assert config.queue_delay_window_size == 100
 
 
 def test_tool_duration_is_recorded_on_next_request_arrival() -> None:
