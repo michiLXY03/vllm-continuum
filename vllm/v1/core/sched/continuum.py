@@ -68,6 +68,7 @@ class PinnedRequest:
     job_id: str
     request: Any
     expires_at: float
+    program_arrival: float = 0.0
     tool_name: str | None = None
     claimed_by: str | None = None
 
@@ -92,6 +93,7 @@ class PinManager:
         job_id: str,
         request: Any,
         expires_at: float,
+        program_arrival: float = 0.0,
         tool_name: str | None = None,
     ) -> PinnedRequest | None:
         previous = self._pins.get(job_id)
@@ -99,6 +101,7 @@ class PinManager:
             job_id=job_id,
             request=request,
             expires_at=expires_at,
+            program_arrival=program_arrival,
             tool_name=tool_name,
             claimed_by=previous.claimed_by if previous is not None else None,
         )
@@ -144,9 +147,9 @@ class PinManager:
     def release_for_pressure(self) -> PinnedRequest | None:
         if not self._pins:
             return None
-        pin = min(
+        pin = max(
             self._pins.values(),
-            key=lambda item: (item.claimed_by is not None, item.expires_at),
+            key=lambda item: (item.program_arrival, item.expires_at, item.job_id),
         )
         del self._pins[pin.job_id]
         return pin

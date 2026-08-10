@@ -98,9 +98,10 @@ class ContinuumSchedulerMixin:
             self._continuum_pins.claim(metadata.job_id, request.request_id)
         super().add_request(request)
 
-    def _continuum_rank(self, request: Request) -> tuple[int, float, float, str]:
+    def _continuum_rank(self, request: Request) -> tuple[int, int, float, float, str]:
         metadata = ContinuumRequestMetadata.from_request(request)
         job_id = metadata.job_id
+        is_preempted = request.status == RequestStatus.PREEMPTED
         is_pinned = job_id is not None and job_id in self._continuum_pins
         job_arrival = (
             self._continuum_job_arrival.get(job_id, request.arrival_time)
@@ -108,7 +109,8 @@ class ContinuumSchedulerMixin:
             else request.arrival_time
         )
         return (
-            0 if is_pinned else 1,
+            0 if is_preempted else 1,
+            0 if is_pinned and not is_preempted else 1,
             job_arrival,
             request.arrival_time,
             request.request_id,
@@ -186,6 +188,9 @@ class ContinuumSchedulerMixin:
                 job_id=metadata.job_id,
                 request=request,
                 expires_at=decision.expires_at,
+                program_arrival=self._continuum_job_arrival.get(
+                    metadata.job_id, request.arrival_time
+                ),
                 tool_name=decision.tool_name,
             )
             if previous is not None:

@@ -199,7 +199,7 @@ class PriorityRequestQueue(RequestQueue):
             yield heapq.heappop(heap_copy)
 
 
-ContinuumRanker = Callable[[Request], tuple[int, float, float, str]]
+ContinuumRanker = Callable[[Request], tuple[int, int, float, float, str]]
 
 
 class ContinuumRequestQueue(FCFSRequestQueue):
@@ -212,9 +212,15 @@ class ContinuumRequestQueue(FCFSRequestQueue):
     def set_ranker(self, ranker: ContinuumRanker) -> None:
         self._ranker = ranker
 
-    def rank(self, request: Request) -> tuple[int, float, float, str]:
+    def rank(self, request: Request) -> tuple[int, int, float, float, str]:
         if self._ranker is None:
-            return (1, request.arrival_time, request.arrival_time, request.request_id)
+            return (
+                1,
+                1,
+                request.arrival_time,
+                request.arrival_time,
+                request.request_id,
+            )
         return self._ranker(request)
 
     def peek_request(self) -> Request:

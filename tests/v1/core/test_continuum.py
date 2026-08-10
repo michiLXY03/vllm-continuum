@@ -24,6 +24,7 @@ from vllm.v1.core.sched.request_queue import (
     SchedulingPolicy,
     create_request_queue,
 )
+from vllm.v1.request import RequestStatus
 
 
 @dataclass
@@ -104,6 +105,7 @@ def _continuum_request(
     this_func_call: str = "pytest",
     arrival_time: float = 0.0,
     num_tokens: int = 100,
+    status: RequestStatus | None = None,
 ) -> Any:
     extra_args = {
         "job_id": job_id,
@@ -116,6 +118,7 @@ def _continuum_request(
         output_token_ids=[],
         arrival_time=arrival_time,
         num_tokens=num_tokens,
+        status=status,
     )
 
 
@@ -148,19 +151,19 @@ def test_claimed_pin_survives_ttl_until_handoff() -> None:
     assert len(pins) == 0
 
 
-def test_pressure_release_prefers_unclaimed_pin() -> None:
+def test_pressure_release_prefers_latest_program_arrival() -> None:
     pins = PinManager()
-    claimed = _Request("claimed")
-    unclaimed = _Request("unclaimed")
-    pins.pin("claimed", claimed, expires_at=1.0)
-    pins.claim("claimed", "next-request")
-    pins.pin("unclaimed", unclaimed, expires_at=2.0)
+    older = _Request("older")
+    newer = _Request("newer")
+    pins.pin("older", older, expires_at=5.0, program_arrival=1.0)
+    pins.pin("newer", newer, expires_at=2.0, program_arrival=2.0)
+    pins.claim("newer", "next-request")
 
     released = pins.release_for_pressure()
 
     assert released is not None
-    assert released.request is unclaimed
-    assert "claimed" in pins
+    assert released.request is newer
+    assert "older" in pins
 
 
 def test_fixed_ttl_policy_uses_tool_duration() -> None:
@@ -367,6 +370,23 @@ def test_continuum_queue_prioritizes_pinned_job_then_job_fcfs() -> None:
     assert scheduler.waiting.pop_request() is pinned_job_request
     assert scheduler.waiting.pop_request() is older_job_first_request
     assert scheduler.waiting.pop_request() is older_job_later_request
+
+
+def test_continuum_queue_prioritizes_preempted_request_before_pin() -> None:
+    scheduler = _Scheduler(continuum_clock=_Clock(10.0))
+    pinned = _continuum_request("pinned", job_id="pinned", arrival_time=1.0)
+    preempted = _continuum_request(
+        "preempted",
+        job_id="preempted",
+        arrival_time=2.0,
+        status=RequestStatus.PREEMPTED,
+    )
+    scheduler.add_request(pinned)
+    scheduler.add_request(preempted)
+    scheduler._continuum_pins.pin("pinned", _Request("finished"), expires_at=12.0)
+
+    assert scheduler.waiting.pop_request() is preempted
+    assert scheduler.waiting.pop_request() is pinned
 
 
 def test_scheduler_hands_off_pin_after_new_request_allocation() -> None:
