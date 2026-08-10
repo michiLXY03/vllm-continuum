@@ -409,8 +409,6 @@ class PaperTTLPolicy:
         ttl_seconds, source, probability, utility = self._select_ttl(
             tool_name, num_context_tokens
         )
-        if ttl_seconds <= 0:
-            return None
         return TTLDecision(
             expires_at=now + ttl_seconds,
             tool_name=tool_name,

@@ -47,6 +47,16 @@ class _KVCacheManager:
         self.freed.append(request)
 
 
+class _RecordingReconstructionCost:
+    def __init__(self, seconds: float = 2.0) -> None:
+        self.seconds = seconds
+        self.seen_token_counts: list[int] = []
+
+    def estimate_seconds(self, num_context_tokens: int) -> float:
+        self.seen_token_counts.append(num_context_tokens)
+        return self.seconds
+
+
 class _SchedulerBase:
     def __init__(self) -> None:
         model_config = SimpleNamespace(skip_tokenizer_init=True)
@@ -93,6 +103,7 @@ def _continuum_request(
     is_last_step: bool = False,
     this_func_call: str = "pytest",
     arrival_time: float = 0.0,
+    num_tokens: int = 100,
 ) -> Any:
     extra_args = {
         "job_id": job_id,
@@ -104,6 +115,7 @@ def _continuum_request(
         sampling_params=SimpleNamespace(extra_args=extra_args),
         output_token_ids=[],
         arrival_time=arrival_time,
+        num_tokens=num_tokens,
     )
 
 
@@ -236,6 +248,24 @@ def test_paper_ttl_maximizes_empirical_utility_and_breaks_ties_shorter() -> None
     assert decision.ttl_seconds == 2.0
     assert decision.finish_probability == 0.4
     assert decision.expected_utility == 2.0
+
+
+def test_paper_ttl_returns_zero_decision_when_pinning_has_no_utility() -> None:
+    config = PaperTTLConfig(history_threshold=0, max_history_samples=10)
+    policy = PaperTTLPolicy(
+        config=config,
+        reconstruction_cost=ConstantReconstructionCostEstimator(0.0),
+    )
+    policy.tool_history.observe("pytest", 5.0)
+    metadata = ContinuumRequestMetadata(job_id="job", this_func_call="pytest")
+
+    decision = policy.on_request_finished(
+        metadata, output_text=None, now=10.0, num_context_tokens=1000
+    )
+
+    assert decision is not None
+    assert decision.ttl_seconds == 0.0
+    assert decision.expected_utility == 0.0
 
 
 def test_tool_duration_is_recorded_on_next_request_arrival() -> None:
@@ -380,3 +410,76 @@ def test_scheduler_releases_pin_on_allocation_pressure() -> None:
     assert scheduler.kv_cache_manager.freed == [old_request]
     assert scheduler._continuum_pin_stats.pressure_unpins == 1
     assert not scheduler._handle_kv_allocation_failure(_Request("waiting"))
+
+
+def test_scheduler_uses_paper_ttl_policy_by_default() -> None:
+    scheduler = _Scheduler(continuum_clock=_Clock(10.0))
+
+    assert isinstance(scheduler._continuum_ttl_policy, PaperTTLPolicy)
+
+
+def test_scheduler_feeds_tool_duration_and_context_tokens_to_policy() -> None:
+    clock = _Clock(10.0)
+    reconstruction_cost = _RecordingReconstructionCost()
+    policy = PaperTTLPolicy(
+        config=PaperTTLConfig(history_threshold=0, max_history_samples=10),
+        reconstruction_cost=reconstruction_cost,
+    )
+    policy.tool_history.observe("other", 1.0)
+    scheduler = _Scheduler(
+        continuum_clock=clock,
+        continuum_ttl_policy=policy,
+    )
+    first = _continuum_request("first", job_id="job", num_tokens=2048)
+    scheduler.add_request(first)
+    scheduler._free_request(first)
+
+    decision = scheduler._continuum_pins.get("job")
+    assert decision is not None
+    clock.now = 13.5
+    scheduler.add_request(_continuum_request("second", job_id="job"))
+
+    assert policy.tool_history.tool_samples("pytest") == (3.5,)
+    assert reconstruction_cost.seen_token_counts == [2048]
+
+
+def test_scheduler_observes_queue_delay_after_zero_ttl() -> None:
+    config = PaperTTLConfig(history_threshold=0, max_history_samples=10)
+    policy = PaperTTLPolicy(
+        config=config,
+        reconstruction_cost=ConstantReconstructionCostEstimator(0.0),
+    )
+    policy.tool_history.observe("pytest", 5.0)
+    clock = _Clock(10.0)
+    scheduler = _Scheduler(
+        continuum_clock=clock,
+        continuum_ttl_policy=policy,
+    )
+    first = _continuum_request("first", job_id="job")
+    scheduler.add_request(first)
+    scheduler._free_request(first)
+    assert "job" in scheduler._continuum_evicted_jobs
+
+    clock.now = 12.0
+    second = _continuum_request("second", job_id="job")
+    scheduler.add_request(second)
+    clock.now = 15.0
+    scheduler._on_waiting_request_allocated(second)
+
+    assert policy.queue_delay.value == 3.0
+
+
+def test_scheduler_observes_program_turns_on_last_step() -> None:
+    policy = PaperTTLPolicy()
+    scheduler = _Scheduler(
+        continuum_clock=_Clock(10.0),
+        continuum_ttl_policy=policy,
+    )
+    scheduler.add_request(_continuum_request("first", job_id="job"))
+    scheduler.add_request(_continuum_request("second", job_id="job"))
+    last = _continuum_request("last", job_id="job", is_last_step=True)
+    scheduler.add_request(last)
+
+    scheduler._free_request(last)
+
+    assert policy.memoryfulness.sample_count == 3

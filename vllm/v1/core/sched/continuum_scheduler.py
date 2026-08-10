@@ -11,7 +11,7 @@ from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.continuum import (
     ContinuumPinStats,
     ContinuumRequestMetadata,
-    LegacyFixedTTLPolicy,
+    PaperTTLPolicy,
     PinManager,
     PinnedRequest,
     TTLDecision,
@@ -37,7 +37,7 @@ class ContinuumSchedulerMixin:
             "continuum_clock", time.monotonic
         )
         self._continuum_ttl_policy: TTLPolicy = kwargs.pop(
-            "continuum_ttl_policy", LegacyFixedTTLPolicy()
+            "continuum_ttl_policy", PaperTTLPolicy()
         )
         output_decoder = kwargs.pop("continuum_output_decoder", None)
         super().__init__(*args, **kwargs)
@@ -46,6 +46,11 @@ class ContinuumSchedulerMixin:
         self._continuum_pin_stats = ContinuumPinStats()
         self._continuum_finish_decisions: dict[str, TTLDecision | None] = {}
         self._continuum_job_arrival: dict[str, float] = {}
+        self._continuum_program_turns: dict[str, int] = {}
+        self._continuum_request_arrival: dict[str, float] = {}
+        self._continuum_request_jobs: dict[str, str] = {}
+        self._continuum_evicted_jobs: set[str] = set()
+        self._continuum_evicted_waiting: dict[str, float] = {}
         self._continuum_output_decoder = output_decoder or self._make_output_decoder()
         self._bind_continuum_queues()
 
@@ -74,14 +79,22 @@ class ContinuumSchedulerMixin:
     def add_request(self, request: Request) -> None:
         self._expire_continuum_pins()
         metadata = ContinuumRequestMetadata.from_request(request)
-        if metadata.enabled:
+        is_new_request = request.request_id not in self.requests
+        if metadata.enabled and is_new_request:
             assert metadata.job_id is not None
+            now = self._continuum_clock()
             self._continuum_job_arrival.setdefault(
                 metadata.job_id, request.arrival_time
             )
-            self._continuum_ttl_policy.on_request_arrival(
-                metadata, self._continuum_clock()
+            self._continuum_program_turns[metadata.job_id] = (
+                self._continuum_program_turns.get(metadata.job_id, 0) + 1
             )
+            self._continuum_request_arrival[request.request_id] = now
+            self._continuum_request_jobs[request.request_id] = metadata.job_id
+            self._continuum_ttl_policy.on_request_arrival(metadata, now)
+            if metadata.job_id in self._continuum_evicted_jobs:
+                self._continuum_evicted_waiting[request.request_id] = now
+                self._continuum_evicted_jobs.discard(metadata.job_id)
             self._continuum_pins.claim(metadata.job_id, request.request_id)
         super().add_request(request)
 
@@ -134,10 +147,21 @@ class ContinuumSchedulerMixin:
                         metadata,
                         self._decode_output(request),
                         self._continuum_clock(),
+                        request.num_tokens,
                     )
                 )
+                if metadata.is_last_step is True:
+                    num_turns = self._continuum_program_turns.pop(metadata.job_id, 0)
+                    self._continuum_ttl_policy.observe_program(num_turns)
+                    previous = self._continuum_pins.pop(metadata.job_id)
+                    if previous is not None:
+                        self._release_continuum_pin(previous)
             if metadata.is_last_step is True or not successful:
-                self._continuum_job_arrival.pop(metadata.job_id, None)
+                self._forget_continuum_program(metadata.job_id)
+            else:
+                self._continuum_request_jobs.pop(request.request_id, None)
+                self._continuum_request_arrival.pop(request.request_id, None)
+                self._continuum_evicted_waiting.pop(request.request_id, None)
         return super()._free_request(request, delay_free_blocks)
 
     def _decode_output(self, request: Request) -> str | None:
@@ -168,17 +192,26 @@ class ContinuumSchedulerMixin:
                 self._release_continuum_pin(previous)
             del self.requests[request.request_id]
             return
+        if metadata.job_id is not None and decision and decision.tool_name is not None:
+            self._mark_continuum_evicted(metadata.job_id)
         super()._free_blocks(request)
 
     def _expire_continuum_pins(self) -> None:
         for pin in self._continuum_pins.expire(self._continuum_clock()):
             self._continuum_pin_stats.ttl_expirations += 1
+            self._mark_continuum_evicted(pin.job_id)
             self._release_continuum_pin(pin)
 
     def _on_waiting_request_allocated(self, request: Request) -> None:
         metadata = ContinuumRequestMetadata.from_request(request)
+        waiting_started = self._continuum_evicted_waiting.pop(request.request_id, None)
+        if waiting_started is not None:
+            queue_delay = max(0.0, self._continuum_clock() - waiting_started)
+            self._continuum_ttl_policy.observe_queue_delay(queue_delay)
+        self._continuum_request_arrival.pop(request.request_id, None)
         if metadata.job_id is None:
             return
+        self._continuum_evicted_jobs.discard(metadata.job_id)
         pin = self._continuum_pins.handoff(metadata.job_id)
         if pin is None:
             return
@@ -190,12 +223,40 @@ class ContinuumSchedulerMixin:
         if pin is None:
             return False
         self._continuum_pin_stats.pressure_unpins += 1
+        self._mark_continuum_evicted(pin.job_id)
         self._release_continuum_pin(pin)
         logger.debug(
             "Continuum released pinned KV for job %s after allocation failure.",
             pin.job_id,
         )
         return True
+
+    def _mark_continuum_evicted(self, job_id: str) -> None:
+        self._continuum_evicted_jobs.add(job_id)
+        for queue in (self.waiting, self.skipped_waiting):
+            for request in queue:
+                metadata = ContinuumRequestMetadata.from_request(request)
+                if metadata.job_id == job_id:
+                    waiting_started = self._continuum_request_arrival.get(
+                        request.request_id, self._continuum_clock()
+                    )
+                    self._continuum_evicted_waiting.setdefault(
+                        request.request_id, waiting_started
+                    )
+
+    def _forget_continuum_program(self, job_id: str) -> None:
+        self._continuum_job_arrival.pop(job_id, None)
+        self._continuum_program_turns.pop(job_id, None)
+        self._continuum_evicted_jobs.discard(job_id)
+        request_ids = [
+            request_id
+            for request_id, request_job_id in self._continuum_request_jobs.items()
+            if request_job_id == job_id
+        ]
+        for request_id in request_ids:
+            self._continuum_evicted_waiting.pop(request_id, None)
+            self._continuum_request_arrival.pop(request_id, None)
+            self._continuum_request_jobs.pop(request_id, None)
 
     def _release_all_continuum_pins(self) -> None:
         for pin in self._continuum_pins.pop_all():
@@ -214,6 +275,11 @@ class ContinuumSchedulerMixin:
         self._release_all_continuum_pins()
         self._continuum_finish_decisions.clear()
         self._continuum_job_arrival.clear()
+        self._continuum_program_turns.clear()
+        self._continuum_request_arrival.clear()
+        self._continuum_request_jobs.clear()
+        self._continuum_evicted_jobs.clear()
+        self._continuum_evicted_waiting.clear()
         super().shutdown()
 
 
