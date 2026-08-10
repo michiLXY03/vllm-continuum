@@ -41,6 +41,33 @@ from .utils import EOS_TOKEN_ID, create_requests, create_scheduler, mock_kv
 pytestmark = pytest.mark.cpu_test
 
 
+def test_kv_allocation_extension_hooks() -> None:
+    scheduler = create_scheduler()
+    request = create_requests(num_requests=1)[0]
+    scheduler.add_request(request)
+
+    original_allocate_slots = scheduler.kv_cache_manager.allocate_slots
+    allocation_attempts = 0
+
+    def fail_first_allocation(*args, **kwargs):
+        nonlocal allocation_attempts
+        allocation_attempts += 1
+        if allocation_attempts == 1:
+            return None
+        return original_allocate_slots(*args, **kwargs)
+
+    scheduler.kv_cache_manager.allocate_slots = fail_first_allocation
+    scheduler._handle_kv_allocation_failure = Mock(return_value=True)
+    scheduler._on_waiting_request_allocated = Mock()
+
+    output = scheduler.schedule()
+
+    assert allocation_attempts == 2
+    assert len(output.scheduled_new_reqs) == 1
+    scheduler._handle_kv_allocation_failure.assert_called_once_with(request)
+    scheduler._on_waiting_request_allocated.assert_called_once_with(request)
+
+
 def test_add_requests():
     scheduler = create_scheduler()
     requests = create_requests(num_requests=10)

@@ -337,6 +337,14 @@ class Scheduler(SchedulerInterface):
                 pass
         return num_new_tokens
 
+    def _handle_kv_allocation_failure(self, request: Request) -> bool:
+        """Release optional scheduler-owned KV and retry allocation if True."""
+        return False
+
+    def _on_waiting_request_allocated(self, request: Request) -> None:
+        """Run after a waiting request has acquired all local KV references."""
+        pass
+
     def schedule(self) -> SchedulerOutput:
         self.current_step += 1
         # NOTE(woosuk) on the scheduling algorithm:
@@ -468,6 +476,9 @@ class Scheduler(SchedulerInterface):
                     if new_blocks is not None:
                         # The request can be scheduled.
                         break
+
+                    if self._handle_kv_allocation_failure(request):
+                        continue
 
                     # The request cannot be scheduled.
                     # Preempt the lowest-priority request.
@@ -758,18 +769,23 @@ class Scheduler(SchedulerInterface):
                     # avoid deadlock and predictable preemptions.
                     reserved_blocks = self._inflight_prefill_reserved_blocks()
 
-                new_blocks = self.kv_cache_manager.allocate_slots(
-                    request,
-                    num_new_tokens,
-                    num_new_computed_tokens=num_new_local_computed_tokens,
-                    new_computed_blocks=new_computed_blocks,
-                    num_lookahead_tokens=effective_lookahead_tokens,
-                    num_external_computed_tokens=num_external_computed_tokens,
-                    delay_cache_blocks=load_kv_async,
-                    num_encoder_tokens=num_encoder_tokens,
-                    full_sequence_must_fit=self.scheduler_reserve_full_isl,
-                    reserved_blocks=reserved_blocks,
-                )
+                while True:
+                    new_blocks = self.kv_cache_manager.allocate_slots(
+                        request,
+                        num_new_tokens,
+                        num_new_computed_tokens=num_new_local_computed_tokens,
+                        new_computed_blocks=new_computed_blocks,
+                        num_lookahead_tokens=effective_lookahead_tokens,
+                        num_external_computed_tokens=num_external_computed_tokens,
+                        delay_cache_blocks=load_kv_async,
+                        num_encoder_tokens=num_encoder_tokens,
+                        full_sequence_must_fit=self.scheduler_reserve_full_isl,
+                        reserved_blocks=reserved_blocks,
+                    )
+                    if new_blocks is not None:
+                        break
+                    if not self._handle_kv_allocation_failure(request):
+                        break
 
                 if new_blocks is None:
                     # The request cannot be scheduled.
@@ -779,6 +795,8 @@ class Scheduler(SchedulerInterface):
                     if request.has_encoder_inputs:
                         self.encoder_cache_manager.free(request)
                     break
+
+                self._on_waiting_request_allocated(request)
 
                 # KVTransfer: the connector uses this info to determine
                 # if a load is needed. Note that

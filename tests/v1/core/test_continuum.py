@@ -115,6 +115,35 @@ def test_pin_manager_replaces_and_expires_by_job() -> None:
     assert len(pins) == 0
 
 
+def test_claimed_pin_survives_ttl_until_handoff() -> None:
+    pins = PinManager()
+    request = _Request("finished")
+    pins.pin("job", request, expires_at=2.0)
+
+    claimed = pins.claim("job", "next-request")
+
+    assert claimed is not None
+    assert claimed.claimed_by == "next-request"
+    assert pins.expire(3.0) == []
+    assert pins.handoff("job") is claimed
+    assert len(pins) == 0
+
+
+def test_pressure_release_prefers_unclaimed_pin() -> None:
+    pins = PinManager()
+    claimed = _Request("claimed")
+    unclaimed = _Request("unclaimed")
+    pins.pin("claimed", claimed, expires_at=1.0)
+    pins.claim("claimed", "next-request")
+    pins.pin("unclaimed", unclaimed, expires_at=2.0)
+
+    released = pins.release_for_pressure()
+
+    assert released is not None
+    assert released.request is unclaimed
+    assert "claimed" in pins
+
+
 def test_fixed_ttl_policy_uses_tool_duration() -> None:
     policy = LegacyFixedTTLPolicy(ttl_seconds=2.0)
     metadata = ContinuumRequestMetadata(job_id="job", this_func_call="pytest")
@@ -200,3 +229,46 @@ def test_continuum_queue_prioritizes_pinned_job_then_job_fcfs() -> None:
     assert scheduler.waiting.pop_request() is pinned_job_request
     assert scheduler.waiting.pop_request() is older_job_first_request
     assert scheduler.waiting.pop_request() is older_job_later_request
+
+
+def test_scheduler_hands_off_pin_after_new_request_allocation() -> None:
+    scheduler = _Scheduler(continuum_clock=_Clock(10.0))
+    old_request = _Request("finished")
+    scheduler._continuum_pins.pin("job", old_request, expires_at=12.0)
+    next_request = _continuum_request("next", job_id="job", arrival_time=11.0)
+
+    scheduler.add_request(next_request)
+    pin = scheduler._continuum_pins.get("job")
+    assert pin is not None
+    assert pin.claimed_by == next_request.request_id
+
+    scheduler._on_waiting_request_allocated(next_request)
+
+    assert scheduler.kv_cache_manager.freed == [old_request]
+    assert len(scheduler._continuum_pins) == 0
+    assert scheduler._continuum_pin_stats.handoffs == 1
+
+
+def test_scheduler_does_not_claim_an_already_expired_pin() -> None:
+    clock = _Clock(10.0)
+    scheduler = _Scheduler(continuum_clock=clock)
+    old_request = _Request("finished")
+    scheduler._continuum_pins.pin("job", old_request, expires_at=11.0)
+    clock.now = 12.0
+
+    scheduler.add_request(_continuum_request("next", job_id="job"))
+
+    assert scheduler.kv_cache_manager.freed == [old_request]
+    assert len(scheduler._continuum_pins) == 0
+    assert scheduler._continuum_pin_stats.ttl_expirations == 1
+
+
+def test_scheduler_releases_pin_on_allocation_pressure() -> None:
+    scheduler = _Scheduler(continuum_clock=_Clock(10.0))
+    old_request = _Request("finished")
+    scheduler._continuum_pins.pin("job", old_request, expires_at=12.0)
+
+    assert scheduler._handle_kv_allocation_failure(_Request("waiting"))
+    assert scheduler.kv_cache_manager.freed == [old_request]
+    assert scheduler._continuum_pin_stats.pressure_unpins == 1
+    assert not scheduler._handle_kv_allocation_failure(_Request("waiting"))

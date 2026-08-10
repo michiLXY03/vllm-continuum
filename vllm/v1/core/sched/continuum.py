@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Protocol
 
 FIXED_TTL_SECONDS = 2.0
@@ -60,6 +60,16 @@ class PinnedRequest:
     request: Any
     expires_at: float
     tool_name: str | None = None
+    claimed_by: str | None = None
+
+
+@dataclass(slots=True)
+class ContinuumPinStats:
+    """Local counters for the three normal ways a pin is released."""
+
+    ttl_expirations: int = 0
+    handoffs: int = 0
+    pressure_unpins: int = 0
 
 
 class PinManager:
@@ -81,6 +91,7 @@ class PinManager:
             request=request,
             expires_at=expires_at,
             tool_name=tool_name,
+            claimed_by=previous.claimed_by if previous is not None else None,
         )
         return previous
 
@@ -90,11 +101,46 @@ class PinManager:
     def pop(self, job_id: str) -> PinnedRequest | None:
         return self._pins.pop(job_id, None)
 
+    def claim(self, job_id: str, request_id: str) -> PinnedRequest | None:
+        pin = self._pins.get(job_id)
+        if pin is None:
+            return None
+        if pin.claimed_by not in (None, request_id):
+            return pin
+        claimed = replace(pin, claimed_by=request_id)
+        self._pins[job_id] = claimed
+        return claimed
+
+    def unclaim(self, job_id: str, request_id: str) -> PinnedRequest | None:
+        pin = self._pins.get(job_id)
+        if pin is None or pin.claimed_by != request_id:
+            return pin
+        unclaimed = replace(pin, claimed_by=None)
+        self._pins[job_id] = unclaimed
+        return unclaimed
+
+    def handoff(self, job_id: str) -> PinnedRequest | None:
+        return self._pins.pop(job_id, None)
+
     def expire(self, now: float) -> list[PinnedRequest]:
-        expired = [pin for pin in self._pins.values() if pin.expires_at <= now]
+        expired = [
+            pin
+            for pin in self._pins.values()
+            if pin.claimed_by is None and pin.expires_at <= now
+        ]
         for pin in expired:
             del self._pins[pin.job_id]
         return expired
+
+    def release_for_pressure(self) -> PinnedRequest | None:
+        if not self._pins:
+            return None
+        pin = min(
+            self._pins.values(),
+            key=lambda item: (item.claimed_by is not None, item.expires_at),
+        )
+        del self._pins[pin.job_id]
+        return pin
 
     def pop_all(self) -> list[PinnedRequest]:
         pins = list(self._pins.values())
@@ -182,9 +228,11 @@ class LegacyFixedTTLPolicy:
         tool_name = metadata.this_func_call
         if tool_name is None and output_text:
             tool_name = self.parser.parse(output_text)
+        if metadata.is_last_step is True:
+            self._last_completion.pop(metadata.job_id, None)
+            return None
         self._last_completion[metadata.job_id] = (now, tool_name)
-
-        if metadata.is_last_step is True or tool_name is None:
+        if tool_name is None:
             return None
         if self.get_average_duration(tool_name) > self.ttl_seconds:
             return None

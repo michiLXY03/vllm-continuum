@@ -9,6 +9,7 @@ from vllm.logger import init_logger
 from vllm.tokenizers.registry import cached_tokenizer_from_config
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.continuum import (
+    ContinuumPinStats,
     ContinuumRequestMetadata,
     LegacyFixedTTLPolicy,
     PinManager,
@@ -21,7 +22,7 @@ from vllm.v1.core.sched.request_queue import (
     RequestQueue,
 )
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 
 logger = init_logger(__name__)
 
@@ -42,6 +43,7 @@ class ContinuumSchedulerMixin:
         super().__init__(*args, **kwargs)
 
         self._continuum_pins = PinManager()
+        self._continuum_pin_stats = ContinuumPinStats()
         self._continuum_finish_decisions: dict[str, TTLDecision | None] = {}
         self._continuum_job_arrival: dict[str, float] = {}
         self._continuum_output_decoder = output_decoder or self._make_output_decoder()
@@ -70,6 +72,7 @@ class ContinuumSchedulerMixin:
         return lambda token_ids: tokenizer.decode(token_ids, skip_special_tokens=True)
 
     def add_request(self, request: Request) -> None:
+        self._expire_continuum_pins()
         metadata = ContinuumRequestMetadata.from_request(request)
         if metadata.enabled:
             assert metadata.job_id is not None
@@ -79,6 +82,7 @@ class ContinuumSchedulerMixin:
             self._continuum_ttl_policy.on_request_arrival(
                 metadata, self._continuum_clock()
             )
+            self._continuum_pins.claim(metadata.job_id, request.request_id)
         super().add_request(request)
 
     def _continuum_rank(self, request: Request) -> tuple[int, float, float, str]:
@@ -117,13 +121,23 @@ class ContinuumSchedulerMixin:
     ) -> dict[str, Any] | None:
         metadata = ContinuumRequestMetadata.from_request(request)
         if metadata.enabled:
-            self._continuum_finish_decisions[request.request_id] = (
-                self._continuum_ttl_policy.on_request_finished(
-                    metadata,
-                    self._decode_output(request),
-                    self._continuum_clock(),
-                )
+            assert metadata.job_id is not None
+            self._continuum_pins.unclaim(metadata.job_id, request.request_id)
+            status = getattr(request, "status", None)
+            successful = status is None or status in (
+                RequestStatus.FINISHED_STOPPED,
+                RequestStatus.FINISHED_LENGTH_CAPPED,
             )
+            if successful:
+                self._continuum_finish_decisions[request.request_id] = (
+                    self._continuum_ttl_policy.on_request_finished(
+                        metadata,
+                        self._decode_output(request),
+                        self._continuum_clock(),
+                    )
+                )
+            if metadata.is_last_step is True or not successful:
+                self._continuum_job_arrival.pop(metadata.job_id, None)
         return super()._free_request(request, delay_free_blocks)
 
     def _decode_output(self, request: Request) -> str | None:
@@ -158,7 +172,30 @@ class ContinuumSchedulerMixin:
 
     def _expire_continuum_pins(self) -> None:
         for pin in self._continuum_pins.expire(self._continuum_clock()):
+            self._continuum_pin_stats.ttl_expirations += 1
             self._release_continuum_pin(pin)
+
+    def _on_waiting_request_allocated(self, request: Request) -> None:
+        metadata = ContinuumRequestMetadata.from_request(request)
+        if metadata.job_id is None:
+            return
+        pin = self._continuum_pins.handoff(metadata.job_id)
+        if pin is None:
+            return
+        self._continuum_pin_stats.handoffs += 1
+        self._release_continuum_pin(pin)
+
+    def _handle_kv_allocation_failure(self, request: Request) -> bool:
+        pin = self._continuum_pins.release_for_pressure()
+        if pin is None:
+            return False
+        self._continuum_pin_stats.pressure_unpins += 1
+        self._release_continuum_pin(pin)
+        logger.debug(
+            "Continuum released pinned KV for job %s after allocation failure.",
+            pin.job_id,
+        )
+        return True
 
     def _release_all_continuum_pins(self) -> None:
         for pin in self._continuum_pins.pop_all():
@@ -175,6 +212,8 @@ class ContinuumSchedulerMixin:
 
     def shutdown(self) -> None:
         self._release_all_continuum_pins()
+        self._continuum_finish_decisions.clear()
+        self._continuum_job_arrival.clear()
         super().shutdown()
 
 
