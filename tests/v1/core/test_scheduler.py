@@ -59,6 +59,48 @@ def test_continuum_scheduler_class_selection(
     assert config.get_scheduler_cls() is expected_cls
 
 
+def test_continuum_scheduler_pins_and_hands_off_real_kv_blocks() -> None:
+    scheduler = create_scheduler(
+        scheduling_policy="continuum",
+        enable_prefix_caching=True,
+        skip_tokenizer_init=True,
+    )
+    now = [10.0]
+    scheduler._continuum_clock = lambda: now[0]
+    first, second = create_requests(
+        num_requests=2,
+        num_tokens=32,
+        same_prompt=True,
+    )
+    assert first.sampling_params is not None
+    assert second.sampling_params is not None
+    first.sampling_params.extra_args = {
+        "job_id": "job",
+        "is_last_step": False,
+        "this_func_call": "pytest",
+    }
+    second.sampling_params.extra_args = {
+        "job_id": "job",
+        "last_func_call": "pytest",
+        "is_last_step": False,
+    }
+
+    scheduler.add_request(first)
+    first_output = scheduler.schedule()
+    assert len(first_output.scheduled_new_reqs) == 1
+    scheduler.finish_requests(first.request_id, RequestStatus.FINISHED_STOPPED)
+    assert len(scheduler._continuum_pins) == 1
+
+    now[0] = 11.0
+    scheduler.add_request(second)
+    second_output = scheduler.schedule()
+
+    assert len(second_output.scheduled_new_reqs) == 1
+    assert second in scheduler.running
+    assert len(scheduler._continuum_pins) == 0
+    assert scheduler._continuum_pin_stats.handoffs == 1
+
+
 def test_kv_allocation_extension_hooks() -> None:
     scheduler = create_scheduler()
     request = create_requests(num_requests=1)[0]

@@ -23,6 +23,7 @@ from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+from vllm.v1.core.sched.request_queue import SchedulingPolicy
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
 from vllm.v1.kv_cache_interface import (
@@ -58,6 +59,7 @@ def create_scheduler(
     pipeline_parallel_size: int = 1,
     use_ec_connector: bool = False,
     ec_role: str | None = None,
+    scheduling_policy: SchedulingPolicy | str = SchedulingPolicy.FCFS,
 ) -> Scheduler | AsyncScheduler:
     """Create scheduler under test.
 
@@ -89,6 +91,11 @@ def create_scheduler(
         disable_chunked_mm_input=disable_chunked_mm_input,
         enable_chunked_prefill=enable_chunked_prefill,
         async_scheduling=async_scheduling,
+        policy=(
+            scheduling_policy.value
+            if isinstance(scheduling_policy, SchedulingPolicy)
+            else scheduling_policy
+        ),
         is_encoder_decoder=model_config.is_encoder_decoder,
     )
     # Cache config, optionally force APC
@@ -162,7 +169,7 @@ def create_scheduler(
     )
     cache_config.num_gpu_blocks = num_blocks
     register_all_kvcache_specs(vllm_config)
-    scheduler_cls = AsyncScheduler if async_scheduling else Scheduler
+    scheduler_cls = scheduler_config.get_scheduler_cls()
     return scheduler_cls(
         vllm_config=vllm_config,
         kv_cache_config=kv_cache_config,
