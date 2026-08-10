@@ -272,6 +272,12 @@ class ResponsesRequest(OpenAIBaseModel):
             "numeric values, used by custom extensions."
         ),
     )
+    # Continuum request metadata. These top-level fields are kept for
+    # compatibility with clients built against the original prototype.
+    job_id: str | None = None
+    last_func_call: str | None = None
+    is_last_step: bool | None = None
+    this_func_call: str | None = None
     kv_transfer_params: dict[str, Any] | None = Field(
         default=None,
         description="KVTransfer parameters used for disaggregated serving.",
@@ -400,6 +406,14 @@ class ResponsesRequest(OpenAIBaseModel):
         extra_args: dict[str, Any] = self.vllm_xargs if self.vllm_xargs else {}
         if self.kv_transfer_params:
             extra_args["kv_transfer_params"] = self.kv_transfer_params
+        if self.job_id is not None:
+            extra_args["job_id"] = self.job_id
+        if self.last_func_call is not None:
+            extra_args["last_func_call"] = self.last_func_call
+        if self.is_last_step is not None:
+            extra_args["is_last_step"] = self.is_last_step
+        if self.this_func_call is not None:
+            extra_args["this_func_call"] = self.this_func_call
 
         return SamplingParams.from_optional(
             temperature=temperature,

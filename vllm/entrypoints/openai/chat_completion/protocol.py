@@ -410,6 +410,13 @@ class ChatCompletionRequest(OpenAIBaseModel):
         ),
     )
 
+    # Continuum request metadata. These top-level fields are kept for
+    # compatibility with clients built against the original prototype.
+    job_id: str | None = None
+    last_func_call: str | None = None
+    is_last_step: bool | None = None
+    this_func_call: str | None = None
+
     repetition_detection: RepetitionDetectionParams | None = Field(
         default=None,
         description="Parameters for detecting repetitive N-gram patterns "
@@ -614,6 +621,14 @@ class ChatCompletionRequest(OpenAIBaseModel):
         if self.kv_transfer_params:
             # Pass in kv_transfer_params via extra_args
             extra_args["kv_transfer_params"] = self.kv_transfer_params
+        if self.job_id is not None:
+            extra_args["job_id"] = self.job_id
+        if self.last_func_call is not None:
+            extra_args["last_func_call"] = self.last_func_call
+        if self.is_last_step is not None:
+            extra_args["is_last_step"] = self.is_last_step
+        if self.this_func_call is not None:
+            extra_args["this_func_call"] = self.this_func_call
         return SamplingParams.from_optional(
             n=self.n,
             presence_penalty=self.presence_penalty,
