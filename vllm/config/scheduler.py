@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 RunnerType = Literal["generate", "pooling", "draft"]
-SchedulerPolicy = Literal["fcfs", "priority"]
+SchedulerPolicy = Literal["fcfs", "priority", "continuum"]
 
 
 @config
@@ -167,6 +167,15 @@ class SchedulerConfig:
 
     def get_scheduler_cls(self) -> type["SchedulerInterface"]:
         if self.scheduler_cls is None:
+            if self.policy == "continuum":
+                from vllm.v1.core.sched.continuum_scheduler import (
+                    AsyncContinuumScheduler,
+                    ContinuumScheduler,
+                )
+
+                if self.async_scheduling:
+                    return AsyncContinuumScheduler
+                return ContinuumScheduler
             if self.async_scheduling:
                 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 

@@ -1,0 +1,141 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+import time
+from collections.abc import Callable, Sequence
+from typing import Any
+
+from vllm.logger import init_logger
+from vllm.tokenizers.registry import cached_tokenizer_from_config
+from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+from vllm.v1.core.sched.continuum import (
+    ContinuumRequestMetadata,
+    LegacyFixedTTLPolicy,
+    PinManager,
+    PinnedRequest,
+    TTLDecision,
+    TTLPolicy,
+)
+from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.request import Request
+
+logger = init_logger(__name__)
+
+OutputDecoder = Callable[[Sequence[int]], str]
+
+
+class ContinuumSchedulerMixin:
+    """Adds Continuum's pin lifecycle without changing KV cache internals."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self._continuum_clock: Callable[[], float] = kwargs.pop(
+            "continuum_clock", time.monotonic
+        )
+        self._continuum_ttl_policy: TTLPolicy = kwargs.pop(
+            "continuum_ttl_policy", LegacyFixedTTLPolicy()
+        )
+        output_decoder = kwargs.pop("continuum_output_decoder", None)
+        super().__init__(*args, **kwargs)
+
+        self._continuum_pins = PinManager()
+        self._continuum_finish_decisions: dict[str, TTLDecision | None] = {}
+        self._continuum_output_decoder = output_decoder or self._make_output_decoder()
+
+    def _make_output_decoder(self) -> OutputDecoder | None:
+        try:
+            tokenizer = cached_tokenizer_from_config(self.vllm_config.model_config)
+        except Exception:
+            logger.warning(
+                "Continuum could not initialize the tokenizer; requests must "
+                "provide this_func_call to enable pinning.",
+                exc_info=True,
+            )
+            return None
+        if tokenizer is None:
+            return None
+        return lambda token_ids: tokenizer.decode(token_ids, skip_special_tokens=True)
+
+    def add_request(self, request: Request) -> None:
+        metadata = ContinuumRequestMetadata.from_request(request)
+        if metadata.enabled:
+            self._continuum_ttl_policy.on_request_arrival(
+                metadata, self._continuum_clock()
+            )
+        super().add_request(request)
+
+    def schedule(self):
+        self._expire_continuum_pins()
+        return super().schedule()
+
+    def _free_request(
+        self, request: Request, delay_free_blocks: bool = False
+    ) -> dict[str, Any] | None:
+        metadata = ContinuumRequestMetadata.from_request(request)
+        if metadata.enabled:
+            self._continuum_finish_decisions[request.request_id] = (
+                self._continuum_ttl_policy.on_request_finished(
+                    metadata,
+                    self._decode_output(request),
+                    self._continuum_clock(),
+                )
+            )
+        return super()._free_request(request, delay_free_blocks)
+
+    def _decode_output(self, request: Request) -> str | None:
+        if self._continuum_output_decoder is None or not request.output_token_ids:
+            return None
+        try:
+            return self._continuum_output_decoder(request.output_token_ids)
+        except Exception:
+            logger.warning(
+                "Continuum could not decode output for request %s.",
+                request.request_id,
+                exc_info=True,
+            )
+            return None
+
+    def _free_blocks(self, request: Request) -> None:
+        metadata = ContinuumRequestMetadata.from_request(request)
+        decision = self._continuum_finish_decisions.pop(request.request_id, None)
+        now = self._continuum_clock()
+        if metadata.job_id is not None and decision and decision.is_active(now):
+            previous = self._continuum_pins.pin(
+                job_id=metadata.job_id,
+                request=request,
+                expires_at=decision.expires_at,
+                tool_name=decision.tool_name,
+            )
+            if previous is not None:
+                self._release_continuum_pin(previous)
+            del self.requests[request.request_id]
+            return
+        super()._free_blocks(request)
+
+    def _expire_continuum_pins(self) -> None:
+        for pin in self._continuum_pins.expire(self._continuum_clock()):
+            self._release_continuum_pin(pin)
+
+    def _release_all_continuum_pins(self) -> None:
+        for pin in self._continuum_pins.pop_all():
+            self._release_continuum_pin(pin)
+
+    def _release_continuum_pin(self, pin: PinnedRequest) -> None:
+        self.kv_cache_manager.free(pin.request)
+
+    def reset_prefix_cache(
+        self, reset_running_requests: bool = False, reset_connector: bool = False
+    ) -> bool:
+        self._release_all_continuum_pins()
+        return super().reset_prefix_cache(reset_running_requests, reset_connector)
+
+    def shutdown(self) -> None:
+        self._release_all_continuum_pins()
+        super().shutdown()
+
+
+class ContinuumScheduler(ContinuumSchedulerMixin, Scheduler):
+    """Synchronous vLLM scheduler with Continuum enabled."""
+
+
+class AsyncContinuumScheduler(ContinuumSchedulerMixin, AsyncScheduler):
+    """Asynchronous vLLM scheduler with Continuum enabled."""

@@ -1,0 +1,168 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+from dataclasses import dataclass
+from types import SimpleNamespace
+from typing import Any
+
+from vllm.v1.core.sched.continuum import (
+    BashToolCallParser,
+    ContinuumRequestMetadata,
+    LegacyFixedTTLPolicy,
+    PinManager,
+)
+from vllm.v1.core.sched.continuum_scheduler import ContinuumSchedulerMixin
+
+
+@dataclass
+class _Request:
+    request_id: str
+
+
+class _Clock:
+    def __init__(self, now: float) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class _KVCacheManager:
+    def __init__(self) -> None:
+        self.freed: list[Any] = []
+
+    def free(self, request: Any) -> None:
+        self.freed.append(request)
+
+
+class _SchedulerBase:
+    def __init__(self) -> None:
+        model_config = SimpleNamespace(skip_tokenizer_init=True)
+        self.vllm_config = SimpleNamespace(model_config=model_config)
+        self.kv_cache_manager = _KVCacheManager()
+        self.requests: dict[str, Any] = {}
+
+    def add_request(self, request: Any) -> None:
+        self.requests[request.request_id] = request
+
+    def schedule(self) -> str:
+        return "scheduled"
+
+    def _free_request(self, request: Any, delay_free_blocks: bool = False) -> None:
+        if not delay_free_blocks:
+            self._free_blocks(request)
+
+    def _free_blocks(self, request: Any) -> None:
+        self.kv_cache_manager.free(request)
+        del self.requests[request.request_id]
+
+    def reset_prefix_cache(
+        self, reset_running_requests: bool = False, reset_connector: bool = False
+    ) -> bool:
+        return True
+
+    def shutdown(self) -> None:
+        pass
+
+
+class _Scheduler(ContinuumSchedulerMixin, _SchedulerBase):
+    pass
+
+
+def _continuum_request(
+    request_id: str,
+    *,
+    job_id: str = "job",
+    is_last_step: bool = False,
+    this_func_call: str = "pytest",
+) -> Any:
+    extra_args = {
+        "job_id": job_id,
+        "is_last_step": is_last_step,
+        "this_func_call": this_func_call,
+    }
+    return SimpleNamespace(
+        request_id=request_id,
+        sampling_params=SimpleNamespace(extra_args=extra_args),
+        output_token_ids=[],
+    )
+
+
+def test_pin_manager_replaces_and_expires_by_job() -> None:
+    pins = PinManager()
+    first = _Request("first")
+    second = _Request("second")
+
+    assert pins.pin("job", first, expires_at=2.0) is None
+    replaced = pins.pin("job", second, expires_at=3.0)
+
+    assert replaced is not None
+    assert replaced.request is first
+    assert pins.expire(2.9) == []
+    assert [pin.request for pin in pins.expire(3.0)] == [second]
+    assert len(pins) == 0
+
+
+def test_fixed_ttl_policy_uses_tool_duration() -> None:
+    policy = LegacyFixedTTLPolicy(ttl_seconds=2.0)
+    metadata = ContinuumRequestMetadata(job_id="job", this_func_call="pytest")
+
+    first = policy.on_request_finished(metadata, output_text=None, now=10.0)
+    assert first is not None
+    assert first.expires_at == 12.0
+
+    policy.on_request_arrival(metadata, now=13.0)
+    second = policy.on_request_finished(metadata, output_text=None, now=14.0)
+
+    assert policy.get_average_duration("pytest") == 3.0
+    assert second is None
+
+
+def test_fixed_ttl_policy_does_not_pin_last_step() -> None:
+    policy = LegacyFixedTTLPolicy()
+    metadata = ContinuumRequestMetadata(
+        job_id="job", is_last_step=True, this_func_call="pytest"
+    )
+
+    assert policy.on_request_finished(metadata, output_text=None, now=10.0) is None
+
+
+def test_bash_tool_call_parser_matches_prototype_format() -> None:
+    parser = BashToolCallParser()
+
+    assert parser.parse("Run:\n```bash\npytest tests/unit\n```") == "pytest"
+    assert parser.parse("No tool call") is None
+    assert parser.parse("```bash\none\n```\n```bash\ntwo\n```") is None
+
+
+def test_scheduler_keeps_kv_until_ttl_expires() -> None:
+    clock = _Clock(10.0)
+    scheduler = _Scheduler(continuum_clock=clock)
+    request = _continuum_request("request")
+
+    scheduler.add_request(request)
+    scheduler._free_request(request)
+
+    assert scheduler.kv_cache_manager.freed == []
+    assert request.request_id not in scheduler.requests
+    assert len(scheduler._continuum_pins) == 1
+
+    clock.now = 11.99
+    assert scheduler.schedule() == "scheduled"
+    assert scheduler.kv_cache_manager.freed == []
+
+    clock.now = 12.0
+    scheduler.schedule()
+    assert scheduler.kv_cache_manager.freed == [request]
+    assert len(scheduler._continuum_pins) == 0
+
+
+def test_scheduler_releases_last_step_immediately() -> None:
+    scheduler = _Scheduler(continuum_clock=_Clock(10.0))
+    request = _continuum_request("request", is_last_step=True)
+
+    scheduler.add_request(request)
+    scheduler._free_request(request)
+
+    assert scheduler.kv_cache_manager.freed == [request]
+    assert len(scheduler._continuum_pins) == 0
