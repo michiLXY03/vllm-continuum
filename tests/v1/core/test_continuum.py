@@ -7,9 +7,16 @@ from typing import Any
 
 from vllm.v1.core.sched.continuum import (
     BashToolCallParser,
+    ConstantReconstructionCostEstimator,
     ContinuumRequestMetadata,
     LegacyFixedTTLPolicy,
+    MemoryfulnessEstimator,
+    PaperTTLConfig,
+    PaperTTLPolicy,
     PinManager,
+    QuadraticReconstructionCostEstimator,
+    SlidingWindowMean,
+    ToolDurationHistory,
 )
 from vllm.v1.core.sched.continuum_scheduler import ContinuumSchedulerMixin
 from vllm.v1.core.sched.request_queue import (
@@ -166,6 +173,107 @@ def test_fixed_ttl_policy_does_not_pin_last_step() -> None:
     )
 
     assert policy.on_request_finished(metadata, output_text=None, now=10.0) is None
+
+
+def test_paper_ttl_uses_cold_start_until_global_history_exceeds_k() -> None:
+    config = PaperTTLConfig(
+        history_threshold=2,
+        cold_start_ttl_seconds=3.0,
+        max_history_samples=10,
+    )
+    policy = PaperTTLPolicy(config=config)
+    metadata = ContinuumRequestMetadata(job_id="job", this_func_call="pytest")
+
+    decision = policy.on_request_finished(
+        metadata, output_text=None, now=10.0, num_context_tokens=1000
+    )
+
+    assert decision is not None
+    assert decision.ttl_seconds == 3.0
+    assert decision.source == "cold_start"
+
+
+def test_paper_ttl_switches_from_global_to_per_tool_history() -> None:
+    config = PaperTTLConfig(history_threshold=2, max_history_samples=10)
+    policy = PaperTTLPolicy(
+        config=config,
+        reconstruction_cost=ConstantReconstructionCostEstimator(10.0),
+    )
+    for duration in (1.0, 2.0, 4.0):
+        policy.tool_history.observe("other", duration)
+    metadata = ContinuumRequestMetadata(job_id="job", this_func_call="pytest")
+
+    global_decision = policy.on_request_finished(
+        metadata, output_text=None, now=10.0, num_context_tokens=1000
+    )
+    assert global_decision is not None
+    assert global_decision.source == "global"
+
+    for duration in (1.0, 2.0, 4.0):
+        policy.tool_history.observe("pytest", duration)
+    tool_decision = policy.on_request_finished(
+        metadata, output_text=None, now=20.0, num_context_tokens=1000
+    )
+    assert tool_decision is not None
+    assert tool_decision.source == "tool"
+
+
+def test_paper_ttl_maximizes_empirical_utility_and_breaks_ties_shorter() -> None:
+    config = PaperTTLConfig(history_threshold=0, max_history_samples=10)
+    policy = PaperTTLPolicy(
+        config=config,
+        reconstruction_cost=ConstantReconstructionCostEstimator(10.0),
+    )
+    for duration in (1.0, 2.0, 4.0, 6.0, 12.0):
+        policy.tool_history.observe("pytest", duration)
+    metadata = ContinuumRequestMetadata(job_id="job", this_func_call="pytest")
+
+    decision = policy.on_request_finished(
+        metadata, output_text=None, now=10.0, num_context_tokens=1000
+    )
+
+    assert decision is not None
+    assert decision.ttl_seconds == 2.0
+    assert decision.finish_probability == 0.4
+    assert decision.expected_utility == 2.0
+
+
+def test_tool_duration_is_recorded_on_next_request_arrival() -> None:
+    policy = PaperTTLPolicy()
+    finished = ContinuumRequestMetadata(job_id="job", this_func_call="pytest")
+    returned = ContinuumRequestMetadata(job_id="job", last_func_call="pytest")
+    policy.on_request_finished(finished, output_text=None, now=10.0)
+
+    policy.on_request_arrival(returned, now=13.5)
+
+    assert policy.tool_history.tool_samples("pytest") == (3.5,)
+
+
+def test_queue_delay_and_memoryfulness_estimators() -> None:
+    queue_delay = SlidingWindowMean(window_size=2)
+    queue_delay.observe(2.0)
+    queue_delay.observe(4.0)
+    queue_delay.observe(6.0)
+    assert queue_delay.value == 5.0
+
+    memoryfulness = MemoryfulnessEstimator()
+    memoryfulness.observe_program(4)
+    assert memoryfulness.value == 1.0
+    assert memoryfulness.sample_count == 4
+
+
+def test_reconstruction_cost_estimators() -> None:
+    assert ConstantReconstructionCostEstimator(3.0).estimate_seconds(1000) == 3.0
+    quadratic = QuadraticReconstructionCostEstimator(
+        quadratic=0.001, linear=0.1, constant=1.0
+    )
+    assert quadratic.estimate_seconds(10) == 2.1
+
+
+def test_tool_duration_finish_probability() -> None:
+    samples = (1.0, 2.0, 4.0, 6.0, 12.0)
+
+    assert ToolDurationHistory.finish_probability(samples, 5.0) == 0.6
 
 
 def test_bash_tool_call_parser_matches_prototype_format() -> None:
