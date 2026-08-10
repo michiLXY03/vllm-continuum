@@ -67,11 +67,18 @@ def test_continuum_scheduler_pins_and_hands_off_real_kv_blocks() -> None:
     )
     now = [10.0]
     scheduler._continuum_clock = lambda: now[0]
-    first, second = create_requests(
-        num_requests=2,
+    first = create_requests(
+        num_requests=1,
         num_tokens=32,
         same_prompt=True,
-    )
+        req_ids=["first"],
+    )[0]
+    second = create_requests(
+        num_requests=1,
+        num_tokens=32,
+        same_prompt=True,
+        req_ids=["second"],
+    )[0]
     assert first.sampling_params is not None
     assert second.sampling_params is not None
     first.sampling_params.extra_args = {
