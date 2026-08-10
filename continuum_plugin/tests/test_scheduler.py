@@ -131,6 +131,9 @@ def _install_vllm_stubs() -> None:
         ),
         "vllm.v1": _module("vllm.v1", __path__=[]),
         "vllm.v1.core": _module("vllm.v1.core", __path__=[]),
+        "vllm.v1.core.kv_cache_manager": _module(
+            "vllm.v1.core.kv_cache_manager", KVCacheManager=_KVCacheManager
+        ),
         "vllm.v1.core.sched": _module("vllm.v1.core.sched", __path__=[]),
         "vllm.v1.core.sched.request_queue": _module(
             "vllm.v1.core.sched.request_queue",
@@ -155,6 +158,7 @@ sys.modules.pop("continuum_vllm.request_queue", None)
 sys.modules.pop("continuum_vllm.scheduler", None)
 scheduler_module = importlib.import_module("continuum_vllm.scheduler")
 scheduler_module.assert_compatible_vllm = lambda: "0.25.1"
+scheduler_module.assert_scheduler_contract = lambda: None
 
 ContinuumScheduler = scheduler_module.ContinuumScheduler
 ContinuumRequestQueue = importlib.import_module(
@@ -333,6 +337,7 @@ def test_shutdown_releases_pins_and_restores_allocate_slots() -> None:
 def test_installation_check_loads_both_scheduler_classes(capsys) -> None:
     check_module = importlib.import_module("continuum_vllm.check")
     check_module.assert_compatible_vllm = lambda: "0.25.1+empty"
+    check_module.assert_scheduler_contract = lambda: None
 
     check_module.main()
 

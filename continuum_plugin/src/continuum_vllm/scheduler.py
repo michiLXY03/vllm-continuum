@@ -11,7 +11,7 @@ from vllm.v1.core.sched.request_queue import RequestQueue
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import Request, RequestStatus
 
-from continuum_vllm.compat import assert_compatible_vllm
+from continuum_vllm.compat import assert_compatible_vllm, assert_scheduler_contract
 from continuum_vllm.policy import (
     ContinuumPinStats,
     ContinuumRequestMetadata,
@@ -33,6 +33,7 @@ class ContinuumSchedulerMixin:
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         assert_compatible_vllm()
+        assert_scheduler_contract()
         self._continuum_clock: Callable[[], float] = kwargs.pop(
             "continuum_clock", time.monotonic
         )
