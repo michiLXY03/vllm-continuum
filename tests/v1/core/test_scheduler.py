@@ -24,6 +24,10 @@ from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.v1.core.sched.continuum_scheduler import (
+    AsyncContinuumScheduler,
+    ContinuumScheduler,
+)
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine import FinishReason
@@ -39,6 +43,20 @@ from vllm.v1.structured_output import StructuredOutputManager
 from .utils import EOS_TOKEN_ID, create_requests, create_scheduler, mock_kv
 
 pytestmark = pytest.mark.cpu_test
+
+
+@pytest.mark.parametrize(
+    ("async_scheduling", "expected_cls"),
+    [(False, ContinuumScheduler), (True, AsyncContinuumScheduler)],
+)
+def test_continuum_scheduler_class_selection(
+    async_scheduling: bool, expected_cls: type[Scheduler]
+) -> None:
+    config = SchedulerConfig.default_factory(
+        policy="continuum", async_scheduling=async_scheduling
+    )
+
+    assert config.get_scheduler_cls() is expected_cls
 
 
 def test_kv_allocation_extension_hooks() -> None:
