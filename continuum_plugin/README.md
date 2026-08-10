@@ -47,6 +47,13 @@ uv pip install --system -e ./continuum_plugin --no-deps --no-build-isolation
 No dependency download or vLLM build is performed. If the image uses a virtual
 environment, omit `--system` and invoke `uv pip` from that environment.
 
+Validate the installed vLLM version and both custom Scheduler classes without
+loading a model:
+
+```bash
+continuum-vllm-check
+```
+
 ## Start vLLM
 
 Use the async scheduler when vLLM async scheduling is enabled:

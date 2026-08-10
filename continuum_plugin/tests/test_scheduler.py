@@ -328,3 +328,14 @@ def test_shutdown_releases_pins_and_restores_allocate_slots() -> None:
     assert manager.freed == [pinned_request]
     assert manager.allocate_slots == original
     assert scheduler.shutdown_called
+
+
+def test_installation_check_loads_both_scheduler_classes(capsys) -> None:
+    check_module = importlib.import_module("continuum_vllm.check")
+    check_module.assert_compatible_vllm = lambda: "0.25.1+empty"
+
+    check_module.main()
+
+    output = capsys.readouterr().out
+    assert "vLLM: 0.25.1+empty" in output
+    assert "AsyncContinuumScheduler" in output
