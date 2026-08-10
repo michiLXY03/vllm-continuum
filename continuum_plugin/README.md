@@ -22,14 +22,30 @@ internal API.
 ## Offline editable install
 
 The target image must already contain vLLM 0.25.1 and its matching device
-plugin. From the repository root:
+plugin. It must also contain `setuptools`, because build isolation is disabled
+to prevent network access. Check the environment first:
+
+```bash
+uv pip show vllm setuptools
+```
+
+Clone this branch on a connected machine and transfer the checkout into the
+offline image:
+
+```bash
+git clone --depth 1 \
+  --branch feature/vllm-v0.25.1-continuum-ttl-plugin \
+  https://github.com/michiLXY03/vllm-continuum.git
+```
+
+Then install only the plugin from the repository root:
 
 ```bash
 uv pip install --system -e ./continuum_plugin --no-deps --no-build-isolation
 ```
 
-The same command can be run with the environment's Python through `uv`; no
-dependency download or vLLM build is performed.
+No dependency download or vLLM build is performed. If the image uses a virtual
+environment, omit `--system` and invoke `uv pip` from that environment.
 
 ## Start vLLM
 
@@ -83,3 +99,28 @@ On the next turn, reuse `job_id` and pass the completed tool name:
 If `this_func_call` is omitted, the default parser recognizes one fenced
 `bash` block in the generated text. Explicit metadata is recommended for other
 tool-call formats.
+
+## TTL configuration
+
+The defaults preserve the public prototype's two-second cold-start behavior.
+Configuration is read once when the Scheduler starts.
+
+| Environment variable | Default | Meaning |
+| --- | ---: | --- |
+| `CONTINUUM_HISTORY_THRESHOLD` | `100` | Samples required before empirical TTL |
+| `CONTINUUM_COLD_START_TTL_SECONDS` | `2.0` | TTL before enough samples exist |
+| `CONTINUUM_MAX_HISTORY_SAMPLES` | `4096` | Global and per-tool history bound |
+| `CONTINUUM_QUEUE_DELAY_WINDOW_SIZE` | `100` | Sliding window used for queue delay T |
+| `CONTINUUM_RECONSTRUCTION_SECONDS` | `2.0` | Constant Prefill-Reload fallback |
+
+For a measured quadratic prefill profile, set all three coefficients. The
+constant fallback is then ignored.
+
+```bash
+export CONTINUUM_PREFILL_QUADRATIC=0.000001
+export CONTINUUM_PREFILL_LINEAR=0.0001
+export CONTINUUM_PREFILL_CONSTANT=0.01
+```
+
+The estimator evaluates
+`quadratic * context_tokens^2 + linear * context_tokens + constant` in seconds.

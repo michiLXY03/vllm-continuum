@@ -15,11 +15,11 @@ from continuum_vllm.compat import assert_compatible_vllm
 from continuum_vllm.policy import (
     ContinuumPinStats,
     ContinuumRequestMetadata,
-    PaperTTLPolicy,
     PinManager,
     PinnedRequest,
     TTLDecision,
     TTLPolicy,
+    paper_ttl_policy_from_env,
 )
 from continuum_vllm.request_queue import ContinuumRequestQueue
 
@@ -36,8 +36,9 @@ class ContinuumSchedulerMixin:
         self._continuum_clock: Callable[[], float] = kwargs.pop(
             "continuum_clock", time.monotonic
         )
-        self._continuum_ttl_policy: TTLPolicy = kwargs.pop(
-            "continuum_ttl_policy", PaperTTLPolicy()
+        ttl_policy = kwargs.pop("continuum_ttl_policy", None)
+        self._continuum_ttl_policy: TTLPolicy = (
+            ttl_policy if ttl_policy is not None else paper_ttl_policy_from_env()
         )
         output_decoder = kwargs.pop("continuum_output_decoder", None)
         super().__init__(*args, **kwargs)

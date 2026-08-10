@@ -3,9 +3,10 @@
 import re
 from bisect import bisect_right
 from collections import defaultdict, deque
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from math import sqrt
+from os import environ as process_environ
 from typing import Any, Literal, Protocol
 
 DEFAULT_TTL_SECONDS = 2.0
@@ -507,3 +508,73 @@ class PaperTTLPolicy:
 
     def observe_program(self, num_turns: int) -> None:
         self.memoryfulness.observe_program(num_turns)
+
+
+def paper_ttl_policy_from_env(
+    environ: Mapping[str, str] | None = None,
+) -> PaperTTLPolicy:
+    """Build the runtime policy from `CONTINUUM_*` environment variables."""
+    values = process_environ if environ is None else environ
+    config = PaperTTLConfig(
+        history_threshold=_env_int(values, "CONTINUUM_HISTORY_THRESHOLD", 100),
+        cold_start_ttl_seconds=_env_float(
+            values, "CONTINUUM_COLD_START_TTL_SECONDS", DEFAULT_TTL_SECONDS
+        ),
+        max_history_samples=_env_int(values, "CONTINUUM_MAX_HISTORY_SAMPLES", 4096),
+        queue_delay_window_size=_env_int(
+            values, "CONTINUUM_QUEUE_DELAY_WINDOW_SIZE", 100
+        ),
+    )
+
+    coefficient_names = (
+        "CONTINUUM_PREFILL_QUADRATIC",
+        "CONTINUUM_PREFILL_LINEAR",
+        "CONTINUUM_PREFILL_CONSTANT",
+    )
+    coefficients = [values.get(name) for name in coefficient_names]
+    if any(value is not None for value in coefficients):
+        if not all(value is not None for value in coefficients):
+            raise ValueError(
+                "quadratic prefill profile requires quadratic, linear, and "
+                "constant coefficients"
+            )
+        reconstruction_cost: ReconstructionCostEstimator = (
+            QuadraticReconstructionCostEstimator(
+                *(
+                    _parse_float(name, value)
+                    for name, value in zip(coefficient_names, coefficients, strict=True)
+                )
+            )
+        )
+    else:
+        reconstruction_cost = ConstantReconstructionCostEstimator(
+            _env_float(
+                values,
+                "CONTINUUM_RECONSTRUCTION_SECONDS",
+                DEFAULT_TTL_SECONDS,
+            )
+        )
+    return PaperTTLPolicy(config=config, reconstruction_cost=reconstruction_cost)
+
+
+def _env_int(values: Mapping[str, str], name: str, default: int) -> int:
+    raw = values.get(name)
+    if raw is None:
+        return default
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be an integer, found {raw!r}") from exc
+
+
+def _env_float(values: Mapping[str, str], name: str, default: float) -> float:
+    raw = values.get(name)
+    return default if raw is None else _parse_float(name, raw)
+
+
+def _parse_float(name: str, value: str | None) -> float:
+    assert value is not None
+    try:
+        return float(value)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a number, found {value!r}") from exc

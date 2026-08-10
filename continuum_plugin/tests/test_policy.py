@@ -14,6 +14,7 @@ from continuum_vllm.policy import (
     QuadraticReconstructionCostEstimator,
     SlidingWindowMean,
     ToolDurationHistory,
+    paper_ttl_policy_from_env,
 )
 
 
@@ -237,3 +238,31 @@ def test_estimators_and_parser() -> None:
     parser = BashToolCallParser()
     assert parser.parse("Run:\n```bash\npytest tests/unit\n```") == "pytest"
     assert parser.parse("No tool call") is None
+
+
+def test_policy_configuration_reads_quadratic_profile_from_environment() -> None:
+    policy = paper_ttl_policy_from_env(
+        {
+            "CONTINUUM_HISTORY_THRESHOLD": "2",
+            "CONTINUUM_COLD_START_TTL_SECONDS": "3.5",
+            "CONTINUUM_MAX_HISTORY_SAMPLES": "20",
+            "CONTINUUM_QUEUE_DELAY_WINDOW_SIZE": "4",
+            "CONTINUUM_PREFILL_QUADRATIC": "0.001",
+            "CONTINUUM_PREFILL_LINEAR": "0.1",
+            "CONTINUUM_PREFILL_CONSTANT": "1.0",
+        }
+    )
+
+    assert policy.config.history_threshold == 2
+    assert policy.config.cold_start_ttl_seconds == 3.5
+    assert policy.reconstruction_cost.estimate_seconds(10) == 2.1
+
+
+def test_policy_configuration_requires_complete_quadratic_profile() -> None:
+    with pytest.raises(ValueError, match="requires quadratic, linear, and constant"):
+        paper_ttl_policy_from_env({"CONTINUUM_PREFILL_QUADRATIC": "0.001"})
+
+
+def test_policy_configuration_rejects_invalid_numbers() -> None:
+    with pytest.raises(ValueError, match="CONTINUUM_HISTORY_THRESHOLD"):
+        paper_ttl_policy_from_env({"CONTINUUM_HISTORY_THRESHOLD": "many"})
